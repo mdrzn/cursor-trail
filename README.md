@@ -89,4 +89,4 @@ Inspired by the [Cursor Trail](https://windhawk.net/mods/cursor-trail) mod for W
 
 ## License
 
-MIT
+GPL-3.0-or-later, see [LICENSE](LICENSE).
