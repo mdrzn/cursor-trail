@@ -2,24 +2,26 @@
 
 CursorTrail adds motion blur, ghost cursors, fading lines and click indicators to the macOS pointer.
 
+**[Download CursorTrail for Mac](https://github.com/mdrzn/cursor-trail/releases/latest/download/CursorTrail.zip)** · macOS 14+ · Apple Silicon and Intel
+
+<table>
+<tr><td width="43%" align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/palette-dark.png"><img src="docs/palette-light.png" width="100%" alt="CursorTrail menu bar controls with a live preview"></picture>
+</td><td width="57%" align="center">
+<strong>Motion blur</strong><br>
+<img src="docs/motion.gif" width="100%" alt="Motion blur follows the shape of the pointer path"><br>
+<strong>Click indicators</strong><br>
+<img src="docs/clicks.gif" width="100%" alt="Halo and pulses for left, right and double clicks">
+</td></tr>
+</table>
+
 | Ghosts | Line |
 |---|---|
 | ![Ghosts](docs/fantasmi.gif) | ![Line](docs/linea.gif) |
 | **Tinted ghosts** | **Animated rainbow** |
 | ![Tinted ghosts](docs/fantasmi-colorati.gif) | ![Rainbow](docs/arcobaleno.gif) |
 
-## Features
-
-- **Three styles** including continuous motion blur, a tapered gradient line and fading cursor copies.
-- **Time-based or fixed-size trails**, with an optional inactivity timeout.
-- **Head-to-tail lists** for width, opacity and size (e.g. `6,3,1`), any number of colors with adjustable blending.
-- **Ghost recoloring:** keep the original colors, tint the inner fill only, the whole cursor, or one specific color.
-- **Extras:** animated rainbow, minimum speed (trail only on fast flicks), 60/30 fps cap, X/Y offset.
-- **Global hotkey** to toggle the trail (no Accessibility permission needed), with an on/off animation.
-- **Menu bar app** with live settings window, launch at login, multi-monitor support.
-- **Low overhead:** drawn with Core Animation layers, no full-screen redraws; it stops drawing when the mouse is still.
-
-## Trying the 0.2 development build
+## Quick controls
 
 Left-click the menu bar icon for a live preview and quick controls. Right-click for the classic menu. Settings are available in Italian and English.
 
@@ -30,62 +32,23 @@ Left-click the menu bar icon for a live preview and quick controls. Right-click 
 - **Rules** lets you pause for a selected app, assign it a preset or pause in detected full-screen sessions. New app rules start disabled for that app. Change the dropdown to pick a preset.
 - **Effects** includes adaptive frame rate and a 30 FPS battery cap.
 
-For this development version build from source. Run `tests/check.sh` to test the rendering engine, presets and indicators off screen.
-
 ## Install
 
-### Option 1 — Homebrew
+1. Download the ZIP above, unzip it and move CursorTrail to Applications. Quit any previous copy first.
+2. Open the app. If macOS blocks it, dismiss the alert. If you trust the download, open System Settings → Privacy & Security, scroll to Security and click **Open Anyway**. Authenticate and confirm **Open**. This build is ad hoc signed and has no Apple notarization.
+3. Click the menu bar icon to choose a preset. Right-click for shortcuts.
 
-```sh
-brew tap mdrzn/tap && brew trust mdrzn/tap      # once: Homebrew asks you to trust third-party taps
-brew install --cask --no-quarantine mdrzn/tap/cursortrail
-```
+Homebrew users can install with `brew install --cask mdrzn/tap/cursortrail`.
 
-`--no-quarantine` skips the first-launch Gatekeeper block described below (CursorTrail isn't notarized). Update with `brew upgrade --cask cursortrail`.
+## Automatic updates
 
-### Option 2 — Download the app
+Install 0.2.0 once by hand if you have 0.1 or an earlier preview. From 0.2.0, [Sparkle](https://sparkle-project.org/) checks GitHub daily, verifies the signed feed and download, and can install updates on quit. Open Settings → General to change either option or check now.
 
-1. Download `CursorTrail.zip` from the [latest release](https://github.com/mdrzn/cursor-trail/releases/latest) and unzip it.
-2. Move `CursorTrail.app` to your **Applications** folder.
-3. Open it. macOS will block it the first time (see below). Once allowed, an icon appears in the menu bar.
+## Build and release
 
-Works on Apple Silicon and Intel Macs, macOS 14 or later.
+Use the Xcode Command Line Tools and run `./build.sh` in a fresh checkout. The first build downloads the pinned Sparkle SDK and verifies its SHA-256 checksum. Run `bash tests/check.sh` for the rendering tests. Use `./make-gifs.sh` (requires ffmpeg) and `./make-screenshots.sh` to regenerate the demos off screen.
 
-#### "CursorTrail cannot be opened" — allowing it anyway
-
-CursorTrail is free and open source, but it is not notarized by Apple (that requires a paid Apple Developer account), so **Gatekeeper** blocks it the first time you open a downloaded copy. This does not mean the app is broken or harmful — you can read and build the source yourself (Option 2).
-
-To allow it:
-
-1. Double-click `CursorTrail.app`. When the warning appears, click **Done** (not "Move to Trash").
-2. Open **System Settings → Privacy & Security**.
-3. Scroll down to the **Security** section: you will see *"CursorTrail was blocked to protect your Mac"*. Click **Open Anyway**.
-4. Confirm with your password or Touch ID, then click **Open** in the last dialog.
-
-You only need to do this once. Alternatively, from Terminal:
-
-```sh
-xattr -dr com.apple.quarantine /Applications/CursorTrail.app
-```
-
-### Option 3 — Build it yourself
-
-Requires macOS 14+ and the Xcode Command Line Tools (`xcode-select --install`); no Xcode project needed. A locally built app is not blocked by Gatekeeper.
-
-```sh
-git clone https://github.com/mdrzn/cursor-trail.git
-cd cursor-trail
-./build.sh            # builds CursorTrail.app for this Mac
-open CursorTrail.app  # icon appears in the menu bar
-```
-
-`./build.sh --universal` builds an Apple Silicon + Intel app and packs it into `CursorTrail.zip`.
-
-The demo GIFs are generated by the app itself, off-screen, with the same rendering engine:
-
-```sh
-./make-gifs.sh        # requires ffmpeg; writes docs/*.gif
-```
+Maintainers should commit the new `VERSION` first. Run `./prepare-release.sh` with the original signing key in Keychain under `local.cursortrail`. Publish both `CursorTrail.zip` and `appcast.xml` from `dist/vX.Y.Z` together in the latest stable GitHub release tagged `vX.Y.Z`. Keep the private key backed up securely outside the repository.
 
 ## Limitations
 

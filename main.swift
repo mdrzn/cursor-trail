@@ -605,6 +605,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         buildWindows()
         buildMenu()
+        #if canImport(Sparkle)
+        DispatchQueue.main.async { _ = Updates.shared }
+        #endif
         installHotKeyHandler(); registerHotKey()
         store.onChange = { [weak self] _ in self?.refresh(force:true) }
         installEffects()
@@ -767,6 +770,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ghostItem = m.addItem(withTitle: tr("Stile: copie fantasma","Style: ghosts"), action: #selector(setGhost), keyEquivalent: "")
         m.addItem(.separator())
         m.addItem(withTitle: tr("Impostazioni…","Settings…"), action: #selector(openSettings), keyEquivalent: ",")
+        #if canImport(Sparkle)
+        m.addItem(withTitle: tr("Cerca aggiornamenti…","Check for Updates…"), action:#selector(checkForUpdates), keyEquivalent:"")
+        #endif
         m.addItem(withTitle: tr("Informazioni su CursorTrail","About CursorTrail"), action: #selector(about), keyEquivalent: "")
         m.addItem(.separator())
         m.addItem(withTitle: tr("Esci","Quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -793,6 +799,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func setLine() { store.c.style = .line;store.c.preset="custom" }
     @objc func setGhost() { store.c.style = .ghost;store.c.preset="custom" }
 
+    #if canImport(Sparkle)
+    @objc func checkForUpdates() {
+        DispatchQueue.main.async { Updates.shared.check() }
+    }
+    #endif
     @objc func about() {
         let credits = NSMutableAttributedString(string: "Made by mdrzn\n", attributes: [.font: NSFont.boldSystemFont(ofSize: 11)])
         credits.append(NSAttributedString(string: Credits.repo + "\n\n", attributes: [.link: URL(string: Credits.repo)!, .font: NSFont.systemFont(ofSize: 11)]))
@@ -832,16 +843,21 @@ enum Credits {
 // CursorTrail --demo <cartella>: disegna fuori schermo, con lo stesso motore dell'app,
 // il cursore che percorre una traiettoria; salva i fotogrammi PNG di ogni scena.
 enum Demo {
-    static let size = CGSize(width: 720, height: 405), scale = 2.0, fps = 50.0, seconds = 3.0
+    static let size = CGSize(width: 480, height: 270), scale = 2.0, fps = 50.0, seconds = 3.0
 
     static var scenes: [(String, Config)] {
-        var ghost = Config(); ghost.style = .ghost;ghost.followCursor=false
-        var line = Config(); line.style = .line; line.lineWidths = "5,1"
-        var rainbow = Config(); rainbow.style = .line; rainbow.rainbow = true; rainbow.rainbowSpeed = 0.6
-        rainbow.lineWidths = "10,6,1"; rainbow.lineDuration = 700; rainbow.lineOpacities = "100,60"
-        var tinted = Config(); tinted.style = .ghost; tinted.ghostColors = ["00A2FF", "8B00FF", "FF2D95"]
-        tinted.ghostSpacing = 16; tinted.ghostDuration = 450; tinted.ghostOpacities = "80,30"
-        return [("fantasmi", ghost), ("linea", line), ("arcobaleno", rainbow), ("fantasmi-colorati", tinted)]
+        var motion=Config().applying("motion",saved:[:])
+        motion.exposure=87;motion.blurStrength=110
+        var ghost=Config().applying("classic",saved:[:])
+        ghost.ghostDuration=390;ghost.ghostSpacing=13
+        let line=Config().applying("neon",saved:[:])
+        var rainbow=Config().applying("rainbow",saved:[:])
+        rainbow.ghostDuration=420;rainbow.ghostOpacities="95,5";rainbow.ghostSizes="1,0.3"
+        var tinted=ghost
+        tinted.ghostColors=["68E2FF","8B79FF","FF66AC"];tinted.ghostOpacities="90,20"
+        let present=Config().applying("present",saved:[:])
+        return [("motion",motion),("clicks",present),("fantasmi",ghost),("linea",line),
+                ("arcobaleno",rainbow),("fantasmi-colorati",tinted)]
     }
 
     // Traiettoria a otto con accelerazioni (anello di 3 s, si ripete senza stacchi)
@@ -855,21 +871,26 @@ enum Demo {
     static func run(_ out: URL) {
         let fm = FileManager.default
         let W = Int(size.width * scale), H = Int(size.height * scale)
-        let hs = CursorArt.arrow.hotSpot, cs = CursorArt.arrow.size
-        guard let cursorImg = CursorArt.arrow.original else { return }
+        let cursors:[NSCursor]=[.arrow,.pointingHand,.iBeam,.openHand]
+        let art=cursors.map{CursorArt($0)}
+        let images=art.map{$0.original}
         for (name, cfg) in scenes {
             let dir = out.appendingPathComponent(name)
             try? fm.removeItem(at: dir); try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let engine = TrailEngine(cfg, mouse: path(0))
+            var current=0
+            engine.sampler.read={ cursors[current] }
             let view = TrailView(frame: NSRect(origin: .zero, size: size))
             view.screenFrame = CGRect(origin: .zero, size: size)
             let n = Int(seconds * fps)
             // un giro "a vuoto" prima di registrare, cosi' la GIF si ripete senza stacchi
             for i in 0..<(2 * n) {
                 let t = Double(i) / fps
+                current = name == "fantasmi" ? (i%n)*cursors.count/n : 0
                 let p = path(t)
                 let f = engine.step(raw: p, now: t)
                 view.render(f, cfg, engine.derived)
+                if cfg.halo {view.highlight(p,drag:false,c:cfg)}
                 guard i >= n else { continue }
                 let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W * 4,
                                     space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -877,8 +898,22 @@ enum Demo {
                 ctx.scaleBy(x: scale, y: scale)
                 background(ctx)
                 view.layer?.render(in: ctx)
+                if cfg.clicks {
+                    for (when,hex) in [(0.37,cfg.leftColor),(1.4,cfg.rightColor),(2.32,cfg.leftColor),(2.43,cfg.leftColor)] {
+                        let u=(t-seconds-when)/0.44
+                        if u>=0 && u<=1 {
+                            let center=path(when)
+                            let r=cfg.clickRadius*(0.22+0.78*(1-pow(1-u,2)))
+                            ctx.setLineWidth(2.6)
+                            ctx.setStrokeColor(RGB(hex:hex).cg(1-u*u))
+                            ctx.strokeEllipse(in:CGRect(x:center.x-r,y:center.y-r,width:r*2,height:r*2))
+                        }
+                    }
+                }
+                let hs=art[current].hotSpot,cs=art[current].size
+                guard let cursorImg=images[current] else {continue}
                 ctx.draw(cursorImg, in: CGRect(x: p.x - hs.x, y: p.y - (cs.height - hs.y), width: cs.width, height: cs.height))
-                caption(ctx)
+                caption(ctx,name)
                 let url = dir.appendingPathComponent(String(format: "%04d.png", i - n))
                 if let img = ctx.makeImage(), let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) {
                     CGImageDestinationAddImage(dest, img, nil); CGImageDestinationFinalize(dest)
@@ -890,16 +925,17 @@ enum Demo {
 
     static func background(_ ctx: CGContext) {
         let g = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
-                           colors: [RGB(hex: "2B2D42").cg(1), RGB(hex: "14151F").cg(1)] as CFArray, locations: [0, 1])!
+                           colors: [RGB(hex: "3E456C").cg(1), RGB(hex: "141729").cg(1)] as CFArray, locations: [0, 1])!
         ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: size.height), end: CGPoint(x: size.width, y: 0), options: [])
     }
 
-    static func caption(_ ctx: CGContext) {
+    static func caption(_ ctx: CGContext,_ name:String) {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
         let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12, weight: .medium),
                                                     .foregroundColor: NSColor(white: 1, alpha: 0.45)]
-        let s = NSAttributedString(string: "CursorTrail · made by mdrzn", attributes: attrs)
+        let labels=["motion":"Motion Blur","clicks":"Presentation","fantasmi":"Follow cursor","linea":"Neon","arcobaleno":"Rainbow","fantasmi-colorati":"Tinted ghosts"]
+        let s = NSAttributedString(string: labels[name] ?? "CursorTrail", attributes: attrs)
         s.draw(at: CGPoint(x: size.width - s.size().width - 14, y: 12))
         NSGraphicsContext.restoreGraphicsState()
     }
@@ -933,6 +969,9 @@ struct SettingsView: View {
                     Text(tr("Copie fantasma","Ghosts")).tag(Style.ghost)
                 }.pickerStyle(.segmented)
             }
+            #if canImport(Sparkle)
+            UpdateSection()
+            #endif
             Section(tr("Scorciatoia da tastiera","Keyboard shortcut")) {
                 Toggle(tr("Attiva/disattiva la scia con una scorciatoia","Toggle trail with a shortcut"), isOn: $s.c.hotkeyEnabled)
                 HStack {
