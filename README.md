@@ -42,7 +42,9 @@ Homebrew users can install with `brew install --cask mdrzn/tap/cursortrail`.
 
 ## Automatic updates
 
-Install 0.2.0 once by hand if you have 0.1 or an earlier preview. From 0.2.0, [Sparkle](https://sparkle-project.org/) checks GitHub daily, verifies the signed feed and download, and can install updates on quit. Open Settings → General to change either option or check now.
+Versions before 0.2.0 need a one-time manual upgrade. Sparkle checks GitHub daily and verifies the feed and archive signatures. Open Settings → General to change preferences or check now.
+
+CursorTrail can now restart to install a verified update after 30 seconds without keyboard or mouse input, once the palette and settings are closed. Turn off idle restart to install on quit, or disable automatic downloads to review updates first.
 
 ## Build and release
 

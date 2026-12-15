@@ -7,6 +7,8 @@ sdk=$(./sparkle.sh)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git archive HEAD | tar -x -C "$tmp"
+swiftc "$tmp/IdleRestart.swift" "$tmp/tests/idle.swift" -o "$tmp/check-idle"
+"$tmp/check-idle"
 [[ $(cat "$tmp/VERSION") == "$version" ]]
 (cd "$tmp"; ./build.sh --universal)
 mkdir "$tmp/feed"

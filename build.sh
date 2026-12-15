@@ -13,7 +13,7 @@ bin="$target/MacOS/CursorTrail"
 ditto --noextattr --noqtn "$sdk/Sparkle.framework" "$target/Frameworks/Sparkle.framework"
 cp "$sdk/LICENSE" "$target/Resources/Sparkle-LICENSE.txt"
 compile(){
-  xcrun swiftc -O -swift-version 5 -target "$1-apple-macos14.0" main.swift Motion.swift Profiles.swift Palette.swift Updates.swift \
+  xcrun swiftc -O -swift-version 5 -target "$1-apple-macos14.0" main.swift Motion.swift Profiles.swift Palette.swift Updates.swift IdleRestart.swift \
     -F "$sdk" -framework Sparkle -Xlinker -rpath -Xlinker '@executable_path/../Frameworks' -o "$tmp/CursorTrail-$1"
 }
 if [[ ${1:-} == --universal ]]; then
