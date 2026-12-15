@@ -8,7 +8,7 @@ import QuartzCore
 import Carbon.HIToolbox
 
 // ================================================================ configurazione
-enum Style: String, Codable, CaseIterable { case line, ghost }
+enum Style: String, Codable, CaseIterable { case line, ghost, motion }
 enum TrailMode: String, Codable, CaseIterable { case time, size }
 enum ReplaceMode: String, Codable, CaseIterable { case auto, whole, custom }
 
@@ -27,6 +27,14 @@ struct Config: Codable, Equatable {
     var lineOpacities = "100,80"
     // Copie fantasma
     var ghostMode: TrailMode = .time
+    var followCursor = true
+    var exposure=62.0, blurStrength=78.0, blurLength=126.0
+    var clicks=false, doublePulse=true, dragHighlight=false, halo=false, locate=false
+    var leftColor="46B6FF", rightColor="FF8465", clickRadius=32.0, haloOpacity=12.0
+    var skipText=false, skipHands=false, skipCrosshair=false, hideMissing=true
+    var skipFullscreen=false, adaptive=true, batterySaver=true
+    var rules=[String:String]()
+    var preset="custom"
     var ghostDuration = 300.0
     var ghostCount = 20.0
     var ghostTimeout = 2000.0
@@ -71,6 +79,9 @@ final class Store: ObservableObject {
     @Published var launchAtLogin = LoginItem.isOn {
         didSet { LoginItem.set(launchAtLogin) }
     }
+    @Published var saved: [String:Config] = Library.load() {didSet {Library.save(saved)}}
+    @Published var currentApp = ""
+    @Published var status = ""
     var onChange: ((Config) -> Void)?
 }
 
@@ -131,19 +142,21 @@ func ramp(_ v: [RGB], _ t: Double, blend: Double) -> RGB {
 }
 func numbers(_ s: String, scale: Double = 1, lo: Double = 0, hi: Double = .infinity, fallback: [Double]) -> [Double] {
     let v = s.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == " " })
-        .compactMap { Double($0.replacingOccurrences(of: ",", with: ".")) }.map { min(max($0 * scale, lo), hi) }
+        .compactMap { Double($0.replacingOccurrences(of: ",", with: ".")) }.filter { $0.isFinite }.map { min(max($0 * scale, lo), hi) }
     return v.isEmpty ? fallback : v
 }
 
 // ================================================================ cursore ricolorato
 // Prepara in anticipo le varianti colorate della freccia (come il mod, max 64), cosi'
 // a ogni frame si cambia solo l'immagine del livello.
-enum CursorArt {
-    static let cursor = NSCursor.arrow
-    static var size: CGSize { cursor.image.size }
-    static var hotSpot: NSPoint { cursor.hotSpot }
+final class CursorArt {
+    static let arrow = CursorArt(.arrow)
+    let cursor: NSCursor
+    init(_ cursor: NSCursor) { self.cursor = cursor }
+    var size: CGSize { cursor.image.size }
+    var hotSpot: NSPoint { cursor.hotSpot }
 
-    static func bitmap() -> (ctx: CGContext, w: Int, h: Int)? {
+    func bitmap() -> (ctx: CGContext, w: Int, h: Int)? {
         let s = size, scale = 2.0
         let w = Int(s.width * scale), h = Int(s.height * scale)
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
@@ -157,10 +170,10 @@ enum CursorArt {
         return (ctx, w, h)
     }
 
-    static var original: CGImage? { bitmap()?.ctx.makeImage() }
+    var original: CGImage? { bitmap()?.ctx.makeImage() }
 
     // tints: un colore per variante. Ritorna le immagini nello stesso ordine.
-    static func baked(_ tints: [RGB], mode: ReplaceMode, custom: RGB) -> [CGImage] {
+    func baked(_ tints: [RGB], mode: ReplaceMode, custom: RGB) -> [CGImage] {
         guard let (ctx0, w, h) = bitmap(), let base = ctx0.data?.assumingMemoryBound(to: UInt8.self) else { return [] }
         let n = w * h
         func px(_ i: Int) -> (RGB, Double) {
@@ -222,7 +235,6 @@ enum CursorArt {
 struct Derived {
     var lineW: [Double] = [], lineO: [Double] = [], lineC: [RGB] = []
     var ghostS: [Double] = [], ghostO: [Double] = []
-    var ghostImages: [CGImage] = []     // varianti: lungo la scia (colori) o lungo la ruota (arcobaleno)
     var ghostRainbow = false
 
     init() {}
@@ -233,27 +245,78 @@ struct Derived {
         ghostS = numbers(c.ghostSizes, lo: 0, hi: 4, fallback: [1, 0])
         ghostO = numbers(c.ghostOpacities, scale: 0.01, lo: 0, hi: 1, fallback: [0.5, 0.2])
         ghostRainbow = c.rainbow
+    }
+}
+
+final class Sprite {
+    let art: CursorArt
+    var images: [CGImage] = []
+    init(_ art: CursorArt, _ c: Config) {
+        self.art = art
         let custom = RGB(hex: c.ghostCustomColor)
         if c.rainbow {
-            ghostImages = CursorArt.baked((0..<32).map { RGB.hue(Double($0) / 32) }, mode: c.ghostReplace, custom: custom)
+            images = art.baked((0..<32).map { RGB.hue(Double($0) / 32) }, mode: c.ghostReplace, custom: custom)
         } else if c.ghostColors.isEmpty {
-            ghostImages = CursorArt.original.map { [$0] } ?? []
+            images = art.original.map { [$0] } ?? []
         } else {
             let cols = c.ghostColors.map { RGB(hex: $0) }
             let k = cols.count == 1 ? 1 : 32
-            ghostImages = CursorArt.baked((0..<k).map { ramp(cols, k == 1 ? 0 : Double($0) / Double(k - 1), blend: c.ghostBlend) },
+            images = art.baked((0..<k).map { ramp(cols, k == 1 ? 0 : Double($0) / Double(k - 1), blend: c.ghostBlend) },
                                           mode: c.ghostReplace, custom: custom)
         }
     }
 }
 
 // ================================================================ modello della scia
-struct Sample { let p: CGPoint; let t: CFTimeInterval; var breakBefore = false }
+// System cursor is best-effort. Limit polling to moving, eligible ghost samples.
+final class CursorSampler {
+    let fallback: Sprite
+    let cfg: Config
+    var read: () -> NSCursor? = { NSCursor.currentSystem }
+    private(set) var suppressed=false
+    private var lastRead = -Double.infinity
+    private var recent: Sprite?
+    private var cache: [(Data, CGPoint, CGSize, Sprite)] = []
+    init(_ c: Config) {cfg = c; fallback = Sprite(.arrow, c)}
+    func sample(_ time: Double) -> Sprite {
+        guard cfg.followCursor || cfg.skipText || cfg.skipHands || cfg.skipCrosshair else {return fallback}
+        if time-lastRead < 1.0/30 - 0.0001 {return recent ?? fallback}
+        lastRead = time
+        suppressed=false
+        guard let cursor = read() else {suppressed=cfg.hideMissing; recent=nil;return fallback}
+        guard cursor.image.size.width > 0, cursor.image.size.height > 0,
+              cursor.image.size.width <= 96, cursor.image.size.height <= 96,
+              let data = cursor.image.tiffRepresentation else {recent=nil; return fallback}
+        if cfg.skipText || cfg.skipHands || cfg.skipCrosshair {
+            suppressed=CursorFilter.blocks(cursor,data,cfg)
+        }
+        guard cfg.followCursor && !suppressed else {recent=nil;return fallback}
+        if let i=cache.firstIndex(where: {$0.0 == data && $0.1 == cursor.hotSpot && $0.2 == cursor.image.size}) {
+            if i != 0 {cache.insert(cache.remove(at:i),at:0)}
+            recent=cache[0].3
+            return cache[0].3
+        }
+        if cfg.hideMissing && CursorFilter.transparent(cursor) {suppressed=true;recent=nil;return fallback}
+        // Avoid allocating a full rainbow palette for large animated cursors.
+        var style=cfg
+        if cursor.image.size.width*cursor.image.size.height>4096 {
+            style.rainbow=false;style.ghostColors=[]
+        }
+        let sprite=Sprite(CursorArt(cursor),style)
+        guard !sprite.images.isEmpty else {recent=nil;return fallback}
+        if cache.count == 8 {cache.removeLast()}
+        cache.insert((data,cursor.hotSpot,cursor.image.size,sprite),at:0)
+        recent=sprite
+        return sprite
+    }
+}
+
+struct Sample { var sprite: Sprite? = nil; let p: CGPoint; let t: CFTimeInterval; var breakBefore = false }
 
 // Cio' che le viste devono disegnare in questo frame (coordinate globali)
 struct FrameData {
     var segments: [(CGPoint, CGPoint, Double)] = []   // (da, a, t) con t 0 = testa, 1 = coda
-    var ghosts: [(CGPoint, Double)] = []
+    var ghosts: [(CGPoint, Double, Sprite)] = []
     var fade = 1.0
     var bounds: CGRect? = nil
     var now: CFTimeInterval = 0
@@ -263,8 +326,10 @@ struct FrameData {
 final class TrailView: NSView {
     static let bands = 48                 // fasce del gradiente della linea
     var lineLayers: [CAShapeLayer] = []
+    let haloLayer = CAShapeLayer()
+    var rendered = false
     var ghostLayers: [CALayer] = []
-    var ghostVariant: [Int] = []
+
     var lineWasVisible = false
     var screenFrame: CGRect = .zero       // rettangolo globale coperto da questa vista
 
@@ -288,8 +353,10 @@ final class TrailView: NSView {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let here = f.bounds.map { $0.intersects(screenFrame) } ?? false
+        if !here && !rendered {return}
+        rendered=here
         renderLine(here && c.style == .line ? f : nil, c, d)
-        renderGhosts(here && c.style == .ghost ? f : nil, c, d)
+        renderGhosts(here && c.style != .line ? f : nil, c, d)
     }
 
     func renderLine(_ f: FrameData?, _ c: Config, _ d: Derived) {
@@ -321,19 +388,16 @@ final class TrailView: NSView {
 
     func renderGhosts(_ f: FrameData?, _ c: Config, _ d: Derived) {
         let g = f?.ghosts ?? []
-        let size = CursorArt.size, hs = CursorArt.hotSpot
         while ghostLayers.count < g.count {
             let l = CALayer()
-            l.bounds = CGRect(origin: .zero, size: size)
-            // ancoraggio sulla punta della freccia (l'hotspot e' misurato dall'alto)
-            l.anchorPoint = CGPoint(x: hs.x / size.width, y: 1 - hs.y / size.height)
-            layer?.addSublayer(l); ghostLayers.append(l); ghostVariant.append(-1)
+            layer?.addSublayer(l); ghostLayers.append(l)
         }
-        let imgs = d.ghostImages
         for (i, l) in ghostLayers.enumerated() {
-            guard i < g.count, !imgs.isEmpty, let f else { if !l.isHidden { l.isHidden = true }; continue }
-            let (p, t) = g[i]
-            let k = max(0.001, ramp(d.ghostS, t))
+            guard i < g.count, let f else {if !l.isHidden {l.isHidden=true;l.contents=nil};continue}
+            let (p,t,sprite) = g[i]
+            let imgs = sprite.images
+            guard !imgs.isEmpty else {l.isHidden=true;continue}
+            let k = c.style == .motion ? 1 : max(0.001, ramp(d.ghostS, t))
             let v: Int
             if d.ghostRainbow {
                 let h = f.now * c.rainbowSpeed - t
@@ -341,11 +405,16 @@ final class TrailView: NSView {
             } else {
                 v = imgs.count == 1 ? 0 : Int(t * Double(imgs.count - 1) + 0.5)
             }
-            if ghostVariant[i] != v { l.contents = imgs[v]; ghostVariant[i] = v }
+            if (l.contents as AnyObject?) !== imgs[v] {
+                let size=sprite.art.size, hs=sprite.art.hotSpot
+                l.bounds=CGRect(origin:.zero,size:size)
+                l.anchorPoint=CGPoint(x:hs.x/size.width,y:1-hs.y/size.height)
+                l.contents=imgs[v]
+            }
             l.isHidden = false
             l.position = local(p)
             l.transform = CATransform3DMakeScale(k, k, 1)
-            l.opacity = Float(ramp(d.ghostO, t) * f.fade)
+            l.opacity = Float((c.style == .motion ? 0.26 * pow(1-t,1.45) : ramp(d.ghostO, t)) * f.fade)
         }
     }
 
@@ -373,10 +442,15 @@ final class TrailView: NSView {
 // ================================================================ motore della scia
 // Stato e logica, senza finestre: lo usano sia l'app sia il generatore di GIF.
 final class TrailEngine {
-    var cfg: Config { didSet { derived = Derived(cfg) } }
+    lazy var sampler=CursorSampler(cfg)
+    var cfg: Config { didSet {
+        derived = Derived(cfg)
+        if cfg != oldValue {sampler=CursorSampler(cfg)}
+        clear()
+    } }
     private(set) var derived: Derived
     var samples: [Sample] = []
-    var ghosts: [Sample] = []
+    var ghosts = GhostBuffer()
     var lastGhostAt: CGPoint?
     var lastMouse: CGPoint
     var lastFrameAt: CFTimeInterval = 0
@@ -385,12 +459,13 @@ final class TrailEngine {
 
     init(_ c: Config, mouse: CGPoint) { cfg = c; derived = Derived(c); lastMouse = mouse }
 
-    func clear() { samples.removeAll(); ghosts.removeAll(); lastGhostAt = nil }
+    func clear() { samples.removeAll(); ghosts.removeAll(); lastGhostAt = nil; slowBreak=false }
 
     // Avanza di un frame con il mouse in `raw` (coordinate globali) all'istante `now`
     func step(raw: CGPoint, now: CFTimeInterval) -> FrameData {
         let c = cfg
         let p = CGPoint(x: raw.x + c.offsetX, y: raw.y - c.offsetY)    // y positivo = verso il basso
+        let previous=CGPoint(x:lastMouse.x+c.offsetX,y:lastMouse.y-c.offsetY)
         let moved = raw != lastMouse
         let dt = max(now - lastFrameAt, 1.0 / 240)
         let speed = hypot(raw.x - lastMouse.x, raw.y - lastMouse.y) / dt
@@ -398,11 +473,24 @@ final class TrailEngine {
         lastMouse = raw; lastFrameAt = now
 
         if c.enabled && moved {
-            if speed >= c.minSpeed { addSample(p, now, c) } else { slowBreak = true }
+            if c.style == .line && (c.skipText || c.skipHands || c.skipCrosshair) {
+                _=sampler.sample(now)
+                if sampler.suppressed {clear();return FrameData(now:now)}
+            }
+            if c.style == .motion {
+                let sprite=sampler.sample(now)
+                if sampler.suppressed {clear()}
+                else {
+                    if ghosts.isEmpty && dt<0.08 {
+                        ghosts.append(Sample(sprite:sprite,p:previous,t:now-dt))
+                    }
+                    ghosts.append(Sample(sprite:sprite,p:p,t:now,breakBefore:speed<c.minSpeed))
+                }
+            } else if speed >= c.minSpeed {addSample(p,now,c)} else {slowBreak=true}
         }
         var f = FrameData(now: now)
         let idle = now - lastMoveAt
-        if c.style == .line { buildLine(&f, c, idle) } else { buildGhosts(&f, c, idle) }
+        if c.style == .line { buildLine(&f, c, idle) } else if c.style == .motion {motion(&f,c)} else { buildGhosts(&f, c, idle) }
         return f
     }
 
@@ -412,7 +500,9 @@ final class TrailEngine {
             if spacing <= 0 { spacing = c.ghostMode == .size ? max(2, 300 / c.ghostCount) : 6 }
             if slowBreak { lastGhostAt = nil; slowBreak = false }
             if let last = lastGhostAt, hypot(p.x - last.x, p.y - last.y) < spacing { return }
-            ghosts.append(Sample(p: p, t: now)); lastGhostAt = p
+            let sprite=sampler.sample(now)
+            if sampler.suppressed {clear();return}
+            ghosts.append(Sample(sprite:sprite,p: p, t: now)); lastGhostAt = p
         } else {
             samples.append(Sample(p: p, t: now, breakBefore: slowBreak)); slowBreak = false
         }
@@ -454,19 +544,19 @@ final class TrailEngine {
     func buildGhosts(_ f: inout FrameData, _ c: Config, _ idle: Double) {
         let dur = c.ghostDuration / 1000
         if c.ghostMode == .time {
-            ghosts.removeAll { f.now - $0.t > dur }
-            f.ghosts = ghosts.map { ($0.p, min(1, (f.now - $0.t) / dur)) }
+            while let first = ghosts.first, f.now-first.t > dur { ghosts.removeFirst() }
+            f.ghosts = ghosts.map { ($0.p, min(1, (f.now - $0.t) / dur), $0.sprite ?? sampler.fallback) }
         } else {
             let n = Int(c.ghostCount)
             if ghosts.count > n { ghosts.removeFirst(ghosts.count - n) }
             f.fade = idleFade(idle, timeoutMs: c.ghostTimeout, durationMs: c.ghostDuration)
             if f.fade <= 0 { ghosts.removeAll() }
             let last = Double(max(n - 1, 1))
-            f.ghosts = ghosts.enumerated().map { ($1.p, Double(ghosts.count - 1 - $0) / last) }
+            f.ghosts = ghosts.enumerated().map { ($1.p, Double(ghosts.count - 1 - $0) / last, $1.sprite ?? sampler.fallback) }
         }
         if ghosts.isEmpty { lastGhostAt = nil }
-        let s = CursorArt.size
-        f.bounds = box(ghosts.map(\.p), margin: max(s.width, s.height) * max(1, derived.ghostS.max() ?? 1))
+        let margin = f.ghosts.reduce(0.0) {max($0,$1.2.art.size.width,$1.2.art.size.height)}
+        f.bounds = box(ghosts.map(\.p), margin: margin * max(1, derived.ghostS.max() ?? 1))
     }
 
     func box(_ pts: [CGPoint], margin: Double) -> CGRect? {
@@ -487,7 +577,16 @@ final class TrailEngine {
 // ================================================================ app
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let store = Store.shared
-    var cfg: Config { store.c }
+    var cfg: Config {effective ?? store.c}
+    var effective:Config?
+    let popover=TrailPanel()
+    var classic=NSMenu()
+    var blocked=false, dragging=false, onBattery=false
+    var lastControl = -10.0, lastPower = -30.0, lastRate = 0.0
+    var slow=false
+    var appID=""
+    var controlTimer:Timer?, controlDown=false
+    var fullscreen=false
     lazy var engine = TrailEngine(store.c, mouse: NSEvent.mouseLocation)
     var views: [TrailView] = []
     var windows: [NSWindow] = []
@@ -499,10 +598,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var hotKeyRef: EventHotKeyRef?
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        if CommandLine.arguments.contains("--try-motion") {
+            if store.saved["Prima di Motion"] == nil {var previous=store.c;previous.followCursor=false;previous.adaptive=false;store.saved["Prima di Motion"]=previous}
+            store.c=store.c.applying("motion",saved:store.saved)
+            store.c.clicks=true;store.c.dragHighlight=true
+        }
         buildWindows()
         buildMenu()
         installHotKeyHandler(); registerHotKey()
-        store.onChange = { [weak self] old in self?.configChanged(from: old) }
+        store.onChange = { [weak self] _ in self?.refresh(force:true) }
+        installEffects()
+        refresh(force:true)
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         // Risveglio: eventi globali del mouse + controllo lento di riserva
@@ -511,6 +617,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let m = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] e in self?.wake(); return e }) { monitors.append(m) }
         idleTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self else { return }
+            self.checkContext()
             if NSEvent.mouseLocation != self.engine.lastMouse { self.wake() }
         }
     }
@@ -549,18 +656,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applyFps() {
-        let f = Float(cfg.fps)
+        let limit = (onBattery && cfg.batterySaver) || (cfg.adaptive && slow)
+        let f = Float(limit ? 30:cfg.fps)
         link?.preferredFrameRateRange = f > 0 ? CAFrameRateRange(minimum: f, maximum: f, preferred: f) : .default
     }
 
-    @objc func screensChanged() { clearTrail(); buildWindows() }
+    @objc func screensChanged() { popover.close(); clearTrail(); buildWindows();refresh(force:true) }
 
     func configChanged(from old: Config) {
+        monitorControl()
         engine.cfg = cfg
         if old.alwaysOnTop != cfg.alwaysOnTop { windows.forEach { $0.level = overlayLevel } }
-        if old.fps != cfg.fps { applyFps() }
-        if old.style != cfg.style || old.lineMode != cfg.lineMode || old.ghostMode != cfg.ghostMode { clearTrail() }
-        if old.enabled != cfg.enabled { clearTrail() }
+        applyFps()
         if (old.hotkeyEnabled, old.hotkeyKey, old.hotkeyCtrl, old.hotkeyOpt, old.hotkeyShift, old.hotkeyCmd)
             != (cfg.hotkeyEnabled, cfg.hotkeyKey, cfg.hotkeyCtrl, cfg.hotkeyOpt, cfg.hotkeyShift, cfg.hotkeyCmd) { registerHotKey() }
         updateMenu()
@@ -570,7 +677,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func clearTrail() { engine.clear(); redraw() }
 
     func wake() {
-        guard let link, link.isPaused else { return }
+        guard !blocked, cfg.enabled, let link, link.isPaused else { return }
         link.isPaused = false
     }
 
@@ -579,7 +686,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // ------------------------------------------------------------ un frame
     @objc func frame(_ l: CADisplayLink) {
         let c = cfg, now = CACurrentMediaTime()
-        let f = engine.step(raw: NSEvent.mouseLocation, now: now)
+        guard c.enabled && !blocked else {l.isPaused=true;return}
+        let mouse=NSEvent.mouseLocation
+        adjustRate(mouse,now)
+        let f=engine.step(raw:mouse, now:now)
+        if c.halo || dragging {views.forEach{$0.highlight(engine.sampler.suppressed ? nil:mouse,drag:dragging,c:c)}}
         views.forEach { $0.render(f, c, engine.derived) }
 
         // Pausa: niente da animare. In modalita' "lunghezza" la scia resta ferma a schermo
@@ -587,7 +698,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let idle = now - engine.lastMoveAt
         guard idle > 0.2 else { return }
         let empty = f.segments.isEmpty && f.ghosts.isEmpty
-        let mode = c.style == .line ? c.lineMode : c.ghostMode
+        let mode = c.style == .line ? c.lineMode : (c.style == .motion ? .time:c.ghostMode)
         let timeout = (c.style == .line ? c.lineTimeout : c.ghostTimeout) / 1000
         let still = mode == .size && f.fade >= 1 && !c.rainbow
         if empty || still {
@@ -643,35 +754,44 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // ------------------------------------------------------------ barra dei menu
-    var enableItem: NSMenuItem!, lineItem: NSMenuItem!, ghostItem: NSMenuItem!
+    var motionItem:NSMenuItem!, enableItem: NSMenuItem!, lineItem: NSMenuItem!, ghostItem: NSMenuItem!
 
     func buildMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "cursorarrow.motionlines", accessibilityDescription: "Scia cursore")
+        statusItem.button?.image = NSImage(systemSymbolName: "cursorarrow.motionlines", accessibilityDescription: tr("Scia cursore","Cursor trail"))
         let m = NSMenu()
-        enableItem = m.addItem(withTitle: "Scia attiva", action: #selector(toggle), keyEquivalent: "")
+        enableItem = m.addItem(withTitle: tr("Scia attiva","Trail enabled"), action: #selector(toggle), keyEquivalent: "")
         m.addItem(.separator())
-        lineItem = m.addItem(withTitle: "Stile: linea", action: #selector(setLine), keyEquivalent: "")
-        ghostItem = m.addItem(withTitle: "Stile: copie fantasma", action: #selector(setGhost), keyEquivalent: "")
+        motionItem=m.addItem(withTitle:"Motion Blur",action:#selector(setMotion),keyEquivalent:"")
+        lineItem = m.addItem(withTitle: tr("Stile: linea","Style: line"), action: #selector(setLine), keyEquivalent: "")
+        ghostItem = m.addItem(withTitle: tr("Stile: copie fantasma","Style: ghosts"), action: #selector(setGhost), keyEquivalent: "")
         m.addItem(.separator())
-        m.addItem(withTitle: "Impostazioni…", action: #selector(openSettings), keyEquivalent: ",")
-        m.addItem(withTitle: "Informazioni su CursorTrail", action: #selector(about), keyEquivalent: "")
+        m.addItem(withTitle: tr("Impostazioni…","Settings…"), action: #selector(openSettings), keyEquivalent: ",")
+        m.addItem(withTitle: tr("Informazioni su CursorTrail","About CursorTrail"), action: #selector(about), keyEquivalent: "")
         m.addItem(.separator())
-        m.addItem(withTitle: "Esci", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        m.addItem(withTitle: tr("Esci","Quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         m.items.forEach { if $0.action != #selector(NSApplication.terminate(_:)) { $0.target = self } }
-        statusItem.menu = m
+        classic=m
+        statusItem.button?.target=self
+        statusItem.button?.action=#selector(showPalette)
+        statusItem.button?.sendAction(on:[.leftMouseUp,.rightMouseUp])
+        if CommandLine.arguments.contains("--show-panel") {
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.6){[weak self] in self?.showPalette()}
+        }
         updateMenu()
     }
 
     func updateMenu() {
         enableItem.state = cfg.enabled ? .on : .off
+        motionItem.state = cfg.style == .motion ? .on : .off
         lineItem.state = cfg.style == .line ? .on : .off
         ghostItem.state = cfg.style == .ghost ? .on : .off
         statusItem.button?.appearsDisabled = !cfg.enabled
     }
 
-    @objc func setLine() { store.c.style = .line }
-    @objc func setGhost() { store.c.style = .ghost }
+    @objc func setMotion() {store.c=store.c.applying("motion",saved:store.saved)}
+    @objc func setLine() { store.c.style = .line;store.c.preset="custom" }
+    @objc func setGhost() { store.c.style = .ghost;store.c.preset="custom" }
 
     @objc func about() {
         let credits = NSMutableAttributedString(string: "Made by mdrzn\n", attributes: [.font: NSFont.boldSystemFont(ofSize: 11)])
@@ -685,7 +805,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func openSettings() {
         if settingsWindow == nil {
             let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView()))
-            w.title = "CursorTrail – Impostazioni"
+            w.title = tr("CursorTrail – Impostazioni","CursorTrail – Settings")
             w.styleMask = [.titled, .closable, .miniaturizable]
             w.isReleasedWhenClosed = false
             w.delegate = self
@@ -715,7 +835,7 @@ enum Demo {
     static let size = CGSize(width: 720, height: 405), scale = 2.0, fps = 50.0, seconds = 3.0
 
     static var scenes: [(String, Config)] {
-        var ghost = Config(); ghost.style = .ghost
+        var ghost = Config(); ghost.style = .ghost;ghost.followCursor=false
         var line = Config(); line.style = .line; line.lineWidths = "5,1"
         var rainbow = Config(); rainbow.style = .line; rainbow.rainbow = true; rainbow.rainbowSpeed = 0.6
         rainbow.lineWidths = "10,6,1"; rainbow.lineDuration = 700; rainbow.lineOpacities = "100,60"
@@ -735,8 +855,8 @@ enum Demo {
     static func run(_ out: URL) {
         let fm = FileManager.default
         let W = Int(size.width * scale), H = Int(size.height * scale)
-        let hs = CursorArt.hotSpot, cs = CursorArt.size
-        guard let cursorImg = CursorArt.original else { return }
+        let hs = CursorArt.arrow.hotSpot, cs = CursorArt.arrow.size
+        guard let cursorImg = CursorArt.arrow.original else { return }
         for (name, cfg) in scenes {
             let dir = out.appendingPathComponent(name)
             try? fm.removeItem(at: dir); try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -791,27 +911,30 @@ struct SettingsView: View {
 
     var body: some View {
         TabView {
-            general.tabItem { Label("Generale", systemImage: "gearshape") }
-            line.tabItem { Label("Linea", systemImage: "scribble") }
-            ghost.tabItem { Label("Fantasmi", systemImage: "cursorarrow.rays") }
-            effects.tabItem { Label("Effetti", systemImage: "sparkles") }
+            general.tabItem { Label(tr("Generale","General"), systemImage: "gearshape") }
+            line.tabItem { Label(tr("Linea","Line"), systemImage: "scribble") }
+            ghost.tabItem { Label(tr("Fantasmi","Ghosts"), systemImage: "cursorarrow.rays") }
+            InteractionSettings().tabItem {Label(tr("Clic","Clicks"),systemImage:"cursorarrow.click")}
+            RulesSettings().tabItem {Label(tr("Regole","Rules"),systemImage:"switch.2")}
+            effects.tabItem { Label(tr("Effetti","Effects"), systemImage: "sparkles") }
         }
         .padding()
-        .frame(width: 560, height: 640)
+        .frame(width: 640, height: 692)
     }
 
     // ---------------------------------------------------------------- generale
     var general: some View {
         Form {
             Section {
-                Toggle("Scia attiva", isOn: $s.c.enabled)
-                Picker("Stile", selection: $s.c.style) {
-                    Text("Linea").tag(Style.line)
-                    Text("Copie fantasma").tag(Style.ghost)
+                Toggle(tr("Scia attiva","Trail enabled"), isOn: $s.c.enabled)
+                Picker(tr("Stile","Style"), selection: $s.c.style) {
+                    Text("Motion Blur").tag(Style.motion)
+                    Text(tr("Linea","Line")).tag(Style.line)
+                    Text(tr("Copie fantasma","Ghosts")).tag(Style.ghost)
                 }.pickerStyle(.segmented)
             }
-            Section("Scorciatoia da tastiera") {
-                Toggle("Attiva/disattiva la scia con una scorciatoia", isOn: $s.c.hotkeyEnabled)
+            Section(tr("Scorciatoia da tastiera","Keyboard shortcut")) {
+                Toggle(tr("Attiva/disattiva la scia con una scorciatoia","Toggle trail with a shortcut"), isOn: $s.c.hotkeyEnabled)
                 HStack {
                     Toggle("⌃", isOn: $s.c.hotkeyCtrl).toggleStyle(.button)
                     Toggle("⌥", isOn: $s.c.hotkeyOpt).toggleStyle(.button)
@@ -822,20 +945,20 @@ struct SettingsView: View {
                                                 set: { s.c.hotkeyKey = String($0.uppercased().suffix(1)) }))
                         .frame(width: 34).multilineTextAlignment(.center)
                     Spacer()
-                    if !hotkeyValid { Text("lettera/cifra + almeno un modificatore").font(.caption).foregroundStyle(.red) }
+                    if !hotkeyValid { Text(tr("lettera/cifra + almeno un modificatore","letter or digit and at least one modifier")).font(.caption).foregroundStyle(.red) }
                 }.disabled(!s.c.hotkeyEnabled)
-                Toggle("Animazione quando si attiva/disattiva", isOn: $s.c.hotkeyAnimate)
+                Toggle(tr("Animazione quando si attiva/disattiva","Animate when toggling"), isOn: $s.c.hotkeyAnimate)
             }
-            Section("Posizione e livello") {
-                slider("Spostamento orizzontale", $s.c.offsetX, -50...50, unit: "pt")
-                slider("Spostamento verticale", $s.c.offsetY, -50...50, unit: "pt")
-                Toggle("Sopra barra dei menu e Dock", isOn: $s.c.alwaysOnTop)
+            Section(tr("Posizione e livello","Position and level")) {
+                slider(tr("Spostamento orizzontale","Horizontal offset"), $s.c.offsetX, -50...50, unit: "pt")
+                slider(tr("Spostamento verticale","Vertical offset"), $s.c.offsetY, -50...50, unit: "pt")
+                Toggle(tr("Sopra barra dei menu e Dock","Above menu bar and Dock"), isOn: $s.c.alwaysOnTop)
             }
-            Section("Sistema") {
-                Toggle("Avvia al login", isOn: $s.launchAtLogin)
+            Section(tr("Sistema","System")) {
+                Toggle(tr("Avvia al login","Launch at login"), isOn: $s.launchAtLogin)
                 HStack {
                     Spacer()
-                    Button("Ripristina valori predefiniti") { s.c = Config() }
+                    Button(tr("Ripristina valori predefiniti","Restore defaults")) { s.c = Config() }
                 }
             }
             Section {
@@ -857,27 +980,27 @@ struct SettingsView: View {
     // ---------------------------------------------------------------- linea
     var line: some View {
         Form {
-            Section("Lunghezza") {
-                modePicker($s.c.lineMode, time: "A tempo", size: "A lunghezza fissa")
+            Section(tr("Lunghezza","Length")) {
+                modePicker($s.c.lineMode, time: tr("A tempo","Time based"), size: tr("A lunghezza fissa","Fixed length"))
                 if s.c.lineMode == .time {
-                    slider("Durata della coda", $s.c.lineDuration, 20...5000, step: 10, unit: "ms")
+                    slider(tr("Durata della coda","Trail duration"), $s.c.lineDuration, 20...5000, step: 10, unit: "ms")
                 } else {
-                    slider("Lunghezza massima", $s.c.lineLength, 20...5000, step: 10, unit: "pt")
-                    slider("Sparisce dopo (0 = mai)", $s.c.lineTimeout, 0...10000, step: 100, unit: "ms")
-                    slider("Durata della dissolvenza", $s.c.lineDuration, 20...5000, step: 10, unit: "ms")
+                    slider(tr("Lunghezza massima","Maximum length"), $s.c.lineLength, 20...5000, step: 10, unit: "pt")
+                    slider(tr("Sparisce dopo (0 = mai)","Hide after (0 = never)"), $s.c.lineTimeout, 0...10000, step: 100, unit: "ms")
+                    slider(tr("Durata della dissolvenza","Fade duration"), $s.c.lineDuration, 20...5000, step: 10, unit: "ms")
                 }
             }
             Section {
-                listField("Spessore", $s.c.lineWidths, hint: "punti, dalla testa alla coda — es. 2,1 oppure 6,3,1")
-                listField("Opacità", $s.c.lineOpacities, hint: "% dalla testa alla coda — es. 100,80 oppure 100,0")
-            } header: { Text("Forma") } footer: {
-                Text("Ogni valore occupa una parte uguale della scia; ripeterlo ne allarga la parte (es. 4,4,1).").font(.caption)
+                listField(tr("Spessore","Width"), $s.c.lineWidths, hint: tr("punti, dalla testa alla coda — es. 2,1 oppure 6,3,1","points from head to tail, e.g. 2,1 or 6,3,1"))
+                listField(tr("Opacità","Opacity"), $s.c.lineOpacities, hint: tr("% dalla testa alla coda — es. 100,80 oppure 100,0","% from head to tail, e.g. 100,80 or 100,0"))
+            } header: { Text(tr("Forma","Shape")) } footer: {
+                Text(tr("Ogni valore occupa una parte uguale della scia; ripeterlo ne allarga la parte (es. 4,4,1).","Repeat a value to extend its section of the trail, e.g. 4,4,1.")).font(.caption)
             }
-            Section("Colore") {
+            Section(tr("Colore","Color")) {
                 ColorListEditor(hexes: $s.c.lineColors, minCount: 1)
                     .disabled(s.c.rainbow)
-                slider("Sfumatura tra i colori", $s.c.lineBlend, 0...100, unit: "%")
-                if s.c.rainbow { Text("L'arcobaleno (scheda Effetti) sostituisce questi colori.").font(.caption).foregroundStyle(.secondary) }
+                slider(tr("Sfumatura tra i colori","Color blending"), $s.c.lineBlend, 0...100, unit: "%")
+                if s.c.rainbow { Text(tr("L'arcobaleno (scheda Effetti) sostituisce questi colori.","Rainbow in Effects overrides these colors.")).font(.caption).foregroundStyle(.secondary) }
             }
         }.formStyle(.grouped)
     }
@@ -885,37 +1008,43 @@ struct SettingsView: View {
     // ---------------------------------------------------------------- fantasmi
     var ghost: some View {
         Form {
-            Section("Quantità") {
-                modePicker($s.c.ghostMode, time: "A tempo", size: "Numero fisso")
+            Section("Motion Blur") {
+                slider(tr("Esposizione","Exposure"),$s.c.exposure,20...160,unit:"ms")
+                slider(tr("Intensità","Strength"),$s.c.blurStrength,10...150,unit:"%")
+                slider(tr("Lunghezza massima","Maximum length"),$s.c.blurLength,30...220,unit:"pt")
+            }
+            Section(tr("Quantità","Quantity")) {
+                Toggle(tr("Segui il cursore di sistema (beta)","Follow system cursor (beta)"), isOn: $s.c.followCursor)
+                modePicker($s.c.ghostMode, time: tr("A tempo","Time based"), size: tr("Numero fisso","Fixed count"))
                 if s.c.ghostMode == .time {
-                    slider("Durata della coda", $s.c.ghostDuration, 20...5000, step: 10, unit: "ms")
+                    slider(tr("Durata della coda","Trail duration"), $s.c.ghostDuration, 20...5000, step: 10, unit: "ms")
                 } else {
-                    slider("Numero di copie", $s.c.ghostCount, 2...512, unit: "")
-                    slider("Sparisce dopo (0 = mai)", $s.c.ghostTimeout, 0...10000, step: 100, unit: "ms")
-                    slider("Durata della dissolvenza", $s.c.ghostDuration, 20...5000, step: 10, unit: "ms")
+                    slider(tr("Numero di copie","Number of ghosts"), $s.c.ghostCount, 2...512, unit: "")
+                    slider(tr("Sparisce dopo (0 = mai)","Hide after (0 = never)"), $s.c.ghostTimeout, 0...10000, step: 100, unit: "ms")
+                    slider(tr("Durata della dissolvenza","Fade duration"), $s.c.ghostDuration, 20...5000, step: 10, unit: "ms")
                 }
-                slider("Distanza tra le copie (0 = auto)", $s.c.ghostSpacing, 0...200, unit: "pt")
+                slider(tr("Distanza tra le copie (0 = auto)","Spacing (0 = auto)"), $s.c.ghostSpacing, 0...200, unit: "pt")
             }
             Section {
-                listField("Dimensione", $s.c.ghostSizes, hint: "1 = come il cursore — es. 1,0 oppure 1,1,0.5")
-                listField("Opacità", $s.c.ghostOpacities, hint: "% dalla testa alla coda — es. 50,20")
-            } header: { Text("Forma") } footer: {
-                Text("Valori sopra 1 nella dimensione rendono le copie sgranate.").font(.caption)
+                listField(tr("Dimensione","Size"), $s.c.ghostSizes, hint: tr("1 = come il cursore — es. 1,0 oppure 1,1,0.5","1 = actual cursor size, e.g. 1,0 or 1,1,0.5"))
+                listField(tr("Opacità","Opacity"), $s.c.ghostOpacities, hint: tr("% dalla testa alla coda — es. 50,20","% from head to tail, e.g. 50,20"))
+            } header: { Text(tr("Forma","Shape")) } footer: {
+                Text(tr("Valori sopra 1 nella dimensione rendono le copie sgranate.","Sizes above 1 can look pixelated.")).font(.caption)
             }
-            Section("Colore") {
+            Section(tr("Colore","Color")) {
                 ColorListEditor(hexes: $s.c.ghostColors, minCount: 0)
                     .disabled(s.c.rainbow)
                 if s.c.ghostColors.isEmpty && !s.c.rainbow {
-                    Text("Nessun colore: le copie mantengono i colori del cursore.").font(.caption).foregroundStyle(.secondary)
+                    Text(tr("Nessun colore: le copie mantengono i colori del cursore.","Add colors to tint the original cursor.")).font(.caption).foregroundStyle(.secondary)
                 }
-                slider("Sfumatura tra i colori", $s.c.ghostBlend, 0...100, unit: "%")
-                Picker("Cosa ricolorare", selection: $s.c.ghostReplace) {
-                    Text("Automatico (interno, non il bordo)").tag(ReplaceMode.auto)
-                    Text("Tutto il cursore").tag(ReplaceMode.whole)
-                    Text("Solo un colore specifico").tag(ReplaceMode.custom)
+                slider(tr("Sfumatura tra i colori","Color blending"), $s.c.ghostBlend, 0...100, unit: "%")
+                Picker(tr("Cosa ricolorare","Tint"), selection: $s.c.ghostReplace) {
+                    Text(tr("Automatico (interno, non il bordo)","Automatic (interior only)")).tag(ReplaceMode.auto)
+                    Text(tr("Tutto il cursore","Entire cursor")).tag(ReplaceMode.whole)
+                    Text(tr("Solo un colore specifico","Specific color")).tag(ReplaceMode.custom)
                 }
                 if s.c.ghostReplace == .custom {
-                    ColorPicker("Colore da sostituire", selection: hexColor($s.c.ghostCustomColor), supportsOpacity: false)
+                    ColorPicker(tr("Colore da sostituire","Color to replace"), selection: hexColor($s.c.ghostCustomColor), supportsOpacity: false)
                 }
             }
         }.formStyle(.grouped)
@@ -925,25 +1054,27 @@ struct SettingsView: View {
     var effects: some View {
         Form {
             Section {
-                Toggle("Arcobaleno animato", isOn: $s.c.rainbow)
-                slider("Velocità dell'arcobaleno", $s.c.rainbowSpeed, 0.05...3, step: 0.05, unit: "giri/s", decimals: 2)
+                Toggle(tr("Arcobaleno animato","Animated rainbow"), isOn: $s.c.rainbow)
+                slider(tr("Velocità dell'arcobaleno","Rainbow speed"), $s.c.rainbowSpeed, 0.05...3, step: 0.05, unit: tr("giri/s","rev/s"), decimals: 2)
                     .disabled(!s.c.rainbow)
-            } header: { Text("Colore") } footer: {
-                Text("Vale sia per la linea sia per i fantasmi e sostituisce i colori scelti.").font(.caption)
+            } header: { Text(tr("Colore","Color")) } footer: {
+                Text(tr("Vale sia per la linea sia per i fantasmi e sostituisce i colori scelti.","Rainbow overrides the selected trail colors.")).font(.caption)
             }
             Section {
-                slider("Velocità minima", $s.c.minSpeed, 0...3000, step: 50, unit: "pt/s")
-            } header: { Text("Movimento") } footer: {
-                Text("La scia compare solo quando il mouse si muove più veloce di così (0 = sempre).").font(.caption)
+                slider(tr("Velocità minima","Minimum speed"), $s.c.minSpeed, 0...3000, step: 50, unit: "pt/s")
+            } header: { Text(tr("Movimento","Motion")) } footer: {
+                Text(tr("La scia compare solo quando il mouse si muove più veloce di così (0 = sempre).","The trail appears above this speed (0 = always).")).font(.caption)
             }
             Section {
-                Picker("Aggiornamenti al secondo", selection: $s.c.fps) {
-                    Text("Come lo schermo").tag(0.0)
+                Toggle(tr("Riduci gli FPS nei movimenti lenti","Lower frame rate during slow movement"),isOn:$s.c.adaptive)
+                Toggle(tr("Limita a 30 FPS a batteria","Limit to 30 FPS on battery"),isOn:$s.c.batterySaver)
+                Picker(tr("Aggiornamenti al secondo","Frame rate"), selection: $s.c.fps) {
+                    Text(tr("Come lo schermo","Display rate")).tag(0.0)
                     Text("60").tag(60.0)
                     Text("30").tag(30.0)
                 }.pickerStyle(.segmented)
-            } header: { Text("Prestazioni") } footer: {
-                Text("Meno aggiornamenti = meno consumo, ma scia meno fluida.").font(.caption)
+            } header: { Text(tr("Prestazioni","Performance")) } footer: {
+                Text(tr("Meno aggiornamenti = meno consumo, ma scia meno fluida.","Lower frame rates reduce power usage.")).font(.caption)
             }
         }.formStyle(.grouped)
     }
@@ -961,7 +1092,7 @@ struct SettingsView: View {
     }
 
     func modePicker(_ v: Binding<TrailMode>, time: String, size: String) -> some View {
-        Picker("Modalità", selection: v) {
+        Picker(tr("Modalità","Mode"), selection: v) {
             Text(time).tag(TrailMode.time)
             Text(size).tag(TrailMode.size)
         }.pickerStyle(.segmented)
@@ -990,7 +1121,7 @@ struct ColorListEditor: View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(hexes.enumerated()), id: \.offset) { i, hex in
                 HStack {
-                    Text(i == 0 ? "Testa" : i == hexes.count - 1 ? "Coda" : "\(i + 1)°")
+                    Text(i == 0 ? tr("Testa","Head") : i == hexes.count - 1 ? tr("Coda","Tail") : "\(i + 1)°")
                         .frame(width: 44, alignment: .leading).foregroundStyle(.secondary)
                     ColorPicker("", selection: hexColor(Binding(
                         get: { i < hexes.count ? hexes[i] : hex },
@@ -1001,7 +1132,7 @@ struct ColorListEditor: View {
                         .buttonStyle(.borderless).disabled(hexes.count <= minCount)
                 }
             }
-            Button { hexes.append(hexes.last ?? "FFFFFF") } label: { Label("Aggiungi colore", systemImage: "plus.circle") }
+            Button { hexes.append(hexes.last ?? "FFFFFF") } label: { Label(tr("Aggiungi colore","Add color"), systemImage: "plus.circle") }
                 .buttonStyle(.borderless)
         }
     }
