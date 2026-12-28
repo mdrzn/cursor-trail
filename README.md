@@ -1,5 +1,7 @@
 # CursorTrail
 
+[![Release downloads](https://img.shields.io/github/downloads/mdrzn/cursor-trail/total?color=2ea44f)](https://github.com/mdrzn/cursor-trail/releases)
+
 CursorTrail adds motion blur, ghost cursors, fading lines and click indicators to the macOS pointer.
 
 **[Download CursorTrail for Mac](https://github.com/mdrzn/cursor-trail/releases/latest/download/CursorTrail.zip)** · macOS 14+ · Apple Silicon and Intel
